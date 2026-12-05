@@ -148,6 +148,6 @@ python train_pipeline.py --fast
 
 ## Links
 
-- **GitHub Repository:** `[Add your GitHub URL here]`
-- **Live Streamlit Dashboard:** `[Add your Streamlit Cloud URL here]`
-- **Demo Video:** `[Add your Demo Video URL here]`
+- **GitHub Repository:** `https://github.com/shxroi/smart-room-occupancy-x3`
+- **Live Streamlit Dashboard:** `https://smart-room-occupancy-x3.streamlit.app/`
+- **Demo Video:** `https://drive.google.com/drive/folders/1cSz1EcNzNB4jY8vLiXY66X8UovK7QICy?usp=sharing`
