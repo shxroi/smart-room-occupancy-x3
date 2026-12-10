@@ -36,7 +36,6 @@ st.set_page_config(
     page_title="Smart Room Occupancy – Kelompok X3",
     page_icon="🏢",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 # Subtle clean UI polish
@@ -66,6 +65,56 @@ st.markdown(
         font-size: 0.95rem;
         margin: 0.75rem 0 1.25rem 0;
     }
+    .st-key-room_inspector [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap;
+    }
+    .st-key-room_inspector [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        flex: 1 1 18rem;
+        min-width: 0;
+    }
+    .st-key-room_inspector [data-testid="stHorizontalBlock"] > [data-testid="stColumn"]:last-child {
+        flex-grow: 1.2;
+    }
+    .room-plan {
+        display: grid;
+        grid-template-areas: "wall wall" "desk3 desk4" "center center" "desk1 desk2" "door door";
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-rows: auto 1fr auto 1fr auto;
+        align-items: center;
+        gap: .65rem 1rem;
+        aspect-ratio: 4.6 / 6;
+        max-width: 30rem;
+        padding: 0 .75rem;
+        border: 2px solid #64748B;
+        background: #FFFFFF;
+        color: #0F172A;
+        box-sizing: border-box;
+        position: relative;
+    }
+    .room-plan::after {
+        content: "";
+        position: absolute;
+        bottom: -2px;
+        left: calc(50% - 1.25rem);
+        width: 2.5rem;
+        border-bottom: 2px dashed #FFFFFF;
+    }
+    .room-node {
+        padding: .35rem .5rem;
+        border: 1px solid #94A3B8;
+        background: #F8FAFC;
+        font-size: .875rem;
+        line-height: 1.45;
+        font-variant-numeric: tabular-nums;
+    }
+    .room-node[aria-current="true"] {
+        outline: 2px solid #2563EB;
+        outline-offset: 1px;
+        background: #EFF6FF;
+    }
+    .room-node--wall, .room-node--center, .room-node--door { justify-self: center; }
+    .room-node--wall { align-self: start; border-top: 0; }
+    .room-node--door { align-self: end; border-bottom: 0; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -139,6 +188,18 @@ HP = R["final_hp"]
 TARGET = R["target"]
 SEQ_LEN = int(HP["seq_len"])
 INFO = R.get("project_info", PROJECT_INFO)
+GA_REVISION = R.get("ga_revision")
+REVISION_REQUIRED = "Run `python train_pipeline.py` and restart the app to load the revised GA artifacts."
+
+# The UCI description specifies sound as microphone voltage and gives no unit for CO₂ slope.
+CHANNELS = {
+    "Temp": ("Temperature", "°C", ".2f"),
+    "Light": ("Light", "lux", ".1f"),
+    "Sound": ("Sound", "V", ".3f"),
+    "CO2": ("CO₂", "ppm", ".1f"),
+    "CO2_Slope": ("CO₂ slope (derived)", "", ".5g"),
+    "PIR": ("PIR motion", "", ""),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +236,144 @@ st.sidebar.caption("Institut Teknologi Kalimantan (ITK)\nGasal 2026/2027")
 # ---------------------------------------------------------------------------
 # Helpers for Plots
 # ---------------------------------------------------------------------------
+def _channel_label(feature: str) -> str:
+    node, kind = feature.split("_", 1)
+    label, unit, _ = CHANNELS[kind]
+    return f"{node} {label}" + (f" ({unit})" if unit else "")
+
+
+def _motion_state(value: float) -> str:
+    return "Motion detected" if value == 1 else "No motion detected"
+
+
+def _channel_reading(feature: str, value: float) -> str:
+    _, kind = feature.split("_", 1)
+    if kind == "PIR":
+        return _motion_state(value)
+    _, unit, fmt = CHANNELS[kind]
+    reading = format(value, fmt)
+    return f"{reading} {unit}" if unit else reading
+
+
+def _room_plan(vals: dict[str, float], selected: str) -> str:
+    def node(area: str, sensor: str, location: str, readings: list[str]) -> str:
+        current = ' aria-current="true"' if selected.startswith(f"{sensor}_") else ""
+        return (
+            f'<div class="room-node room-node--{area}" style="grid-area:{area}"{current}>'
+            f"<strong>{sensor} · {location}</strong><br>{'<br>'.join(readings)}</div>"
+        )
+
+    def reading(feature: str) -> str:
+        return _channel_reading(feature, vals[feature])
+
+    def desk(i: int) -> str:
+        sensor = f"S{i}"
+        return node(
+            f"desk{i}", sensor, f"Desk {i}",
+            [f"{kind}: {reading(f'{sensor}_{kind}')}" for kind in ("Temp", "Light", "Sound")],
+        )
+
+    nodes = [
+        node("wall", "S7", "Top wall", [f"PIR: {reading('S7_PIR')}"]),
+        desk(3),
+        desk(4),
+        node("center", "S5", "Center", [
+            f"CO₂: {reading('S5_CO2')}",
+            f"Derived slope: {reading('S5_CO2_Slope')}",
+        ]),
+        desk(1),
+        desk(2),
+        node("door", "S6", "By door", [f"PIR: {reading('S6_PIR')}"]),
+    ]
+    return '<div class="room-plan" role="group" aria-label="Lab floor plan, 4.6 by 6 meters">' + "".join(nodes) + "</div>"
+
+
+def _sensor_distribution(feature: str, live_value: float, by_occupancy: list[dict]) -> go.Figure:
+    classes = [str(i) for i in range(len(by_occupancy))]
+    counts = [row["n"] for row in by_occupancy]
+    fig = go.Figure()
+    if feature.endswith("_PIR"):
+        fig.add_bar(
+            x=classes,
+            y=[row["active_rate"] for row in by_occupancy],
+            customdata=counts,
+            marker_color="#2563EB",
+            texttemplate="%{y:.0%}",
+            textposition="auto",
+            hovertemplate="Occupancy: %{x}<br>Active: %{y:.1%}<br>Training readings: %{customdata}<extra></extra>",
+        )
+        fig.update_yaxes(title="P(active)", tickformat=".0%", range=[0, 1])
+    else:
+        minima = [row["min"] for row in by_occupancy]
+        maxima = [row["max"] for row in by_occupancy]
+        fig.add_box(
+            x=classes,
+            q1=[row["q1"] for row in by_occupancy],
+            median=[row["median"] for row in by_occupancy],
+            q3=[row["q3"] for row in by_occupancy],
+            lowerfence=minima,
+            upperfence=maxima,
+            text=[f"{count:,} training readings" for count in counts],
+            name="Training distribution",
+            marker_color="#2563EB",
+            boxpoints=False,
+        )
+        fig.add_hline(y=live_value, line_color="#0F172A", line_dash="dash", line_width=2)
+        lower = min(live_value, min(minima))
+        upper = max(live_value, max(maxima))
+        padding = (upper - lower) * 0.05
+        if padding:
+            fig.update_yaxes(range=[lower - padding, upper + padding])
+        kind = feature.split("_", 1)[1]
+        label, unit, _ = CHANNELS[kind]
+        fig.update_yaxes(title=f"{label} ({unit})" if unit else label)
+    fig.update_xaxes(
+        title="Recorded occupancy (people)",
+        type="category",
+        tickvals=classes,
+        ticktext=[f"{occupancy}<br>n={n:,}" for occupancy, n in zip(classes, counts)],
+        fixedrange=True,
+        automargin=True,
+    )
+    fig.update_yaxes(fixedrange=True, automargin=True)
+    fig.update_layout(height=360, showlegend=False, margin=dict(l=10, r=12, t=15, b=20))
+    return fig
+
+
+def _show_room_inspector(vals: dict[str, float]) -> None:
+    with st.container(key="room_inspector"):
+        channel = st.selectbox("Sensor channel to inspect", FEATS, index=FEATS.index("S5_CO2"), format_func=_channel_label)
+        plan, graph = st.columns([1, 1.2])
+        with plan:
+            st.markdown("#### Lab sensor layout")
+            st.markdown(
+                "4.6 m × 6 m · "
+                "[Original lab plan (IIIT Hyderabad)](https://spcrc.iiit.ac.in/blog/img/post/8_dataset_occupancy/occupancy.png)"
+            )
+            st.html(_room_plan(vals, channel))
+        with graph:
+            st.markdown("#### Training readings by recorded occupancy")
+            live_reading = _channel_reading(channel, vals[channel])
+            live_line = "" if channel.endswith("_PIR") or GA_REVISION is None else " (dashed line)"
+            model_use = "Used by the occupancy model" if channel in SEL else "Not used by the occupancy model"
+            if channel == "S5_CO2":
+                model_use += " · Used directly by HVAC"
+            st.caption(f"Current {_channel_label(channel)} reading: **{live_reading}**{live_line} · {model_use}")
+            if GA_REVISION is None:
+                st.info(REVISION_REQUIRED)
+            else:
+                by_occupancy = GA_REVISION["sensor_profile"][channel]["by_occupancy"]
+                if channel.endswith("_PIR"):
+                    st.caption("Each bar shows the share of training readings with motion detected.")
+                else:
+                    st.caption("Boxes span the middle 50%, with a median line and min–max whiskers.")
+                st.plotly_chart(
+                    _sensor_distribution(channel, vals[channel], by_occupancy),
+                    width="stretch",
+                    config={"displayModeBar": False},
+                )
+
+
 def plot_defuzzification(fz: dict, occ: float, co2: float) -> go.Figure:
     fig = go.Figure()
     colors = {"Minimum": "#10B981", "Low": "#3B82F6", "Medium": "#F59E0B", "High": "#EF4444"}
@@ -266,7 +465,7 @@ if page == "Project Overview":
         arch_df = pd.DataFrame(
             [
                 {"Stage": "1. Preprocessing", "Method": "Blocked Chronological Split + StandardScaler", "Role": "Prevents time-series leakage across train/val/test & handles 17.9x class imbalance via class weights."},
-                {"Stage": "2. Feature Selection", "Method": "Genetic Algorithm (Binary Chromosome)", "Role": f"Selects optimal subset of {len(SEL)}/{len(FEATS)} sensors maximizing validation macro-F1 with sparsity penalty."},
+                {"Stage": "2. Feature Selection", "Method": "Genetic Algorithm (Binary Chromosome)", "Role": f"Selects {len(SEL)}/{len(FEATS)} channels using validation Macro-F1 and the GA objective."},
                 {"Stage": "3. Hyperparameter Tuning", "Method": "Particle Swarm Optimization (5D Swarm)", "Role": "Optimizes learning rate, RNN units, dropout, window length, and batch size."},
                 {"Stage": "4. Prediction Engine", "Method": "SimpleRNN (Sequence Classifier)", "Role": "Learns temporal sensor dynamics to predict occupancy probabilities p(0..3) and expected count."},
                 {"Stage": "5. Decision Layer", "Method": "Mamdani Fuzzy Logic (Centroid)", "Role": "Maps expected occupancy & CO₂ (ppm) to HVAC levels: Minimum, Low, Medium, High."},
@@ -468,10 +667,15 @@ elif page == "Dataset Explorer":
 # ---------------------------------------------------------------------------
 elif page == "GA Optimization":
     st.title("Genetic Algorithm (GA) — Sensor Selection")
-    st.markdown(
-        "Binary chromosome encoding (`1 = selected`, `0 = excluded`) over all 16 sensors. "
-        "Fitness function: `Fitness = Validation Macro-F1 − λ × (Selected / Total)`."
-    )
+    st.markdown(f"Each of the {len(FEATS)} channel genes is either `1` (selected) or `0` (excluded).")
+    if GA_REVISION is None:
+        st.caption("These artifacts use the original GA objective, with no channel-score bonus.")
+        st.latex(r"\mathrm{Fitness}=F_{\mathrm{val}}-\lambda\,k/d")
+        st.info(REVISION_REQUIRED)
+    else:
+        st.latex(r"\mathrm{Fitness}=F_{\mathrm{val}}-\lambda\,k/d+\beta\,\bar{s}_{\mathrm{selected}}")
+        st.caption("The mean channel score includes zeros and uses training data only.")
+    st.caption(r"$F_{\mathrm{val}}$ is validation Macro-F1, $k$ is the number of selected channels, and $d$ is the total.")
 
     ga_sum = R["ga_summary"]
     c1, c2, c3, c4 = st.columns(4)
@@ -494,6 +698,8 @@ elif page == "GA Optimization":
             {"Parameter": "Mutation", "Value": f"Bit-flip (rate={R['ga_params']['mutation_rate']})"},
             {"Parameter": "Sparsity Penalty (λ)", "Value": str(R["ga_params"]["lam"])},
         ]
+        if GA_REVISION is not None:
+            cfg_rows.append({"Parameter": "Channel Score Weight (β)", "Value": str(R["ga_params"]["beta"])})
         st.dataframe(pd.DataFrame(cfg_rows), width="stretch", hide_index=True)
 
     with col_runs:
@@ -564,6 +770,81 @@ elif page == "GA Optimization":
         )
         fig_freq.update_layout(height=470, showlegend=False, xaxis_title="Selection Ratio Across Independent Runs")
         st.plotly_chart(fig_freq, width="stretch")
+
+    if GA_REVISION is not None:
+        st.subheader("Sparsity Penalty Sweep on Validation Data")
+        tolerance = GA_REVISION["lambda_val_tolerance"]
+        st.caption(
+            f"Among trial winners within {tolerance:g} of the best validation Macro-F1, "
+            "selection favors fewer channels, then higher Macro-F1, then smaller λ."
+        )
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "λ": trial["lambda"],
+                    "Validation Macro-F1": trial["val_f1"],
+                    "Channels": trial["n_features"],
+                    "Chosen": trial["lambda"] == GA_REVISION["selected_lambda"],
+                }
+                for trial in GA_REVISION["lambda_trials"]
+            ]),
+            column_config={"Validation Macro-F1": st.column_config.NumberColumn(format="%.4f")},
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.subheader("Training Association by Occupancy Transition")
+        st.caption(
+            "Each transition compares readings from two neighboring recorded occupancy classes. "
+            "The value is the chance that a higher-class reading is greater, with ties counted as half. "
+            "50% indicates no directional advantage."
+        )
+        st.latex(r"\mathrm{Channel\ score}=\max(0,\;2\min(p_{0\to1},\,p_{1\to2},\,p_{2\to3})-1)")
+        transition_labels = ("0 → 1", "1 → 2", "2 → 3")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Channel": _channel_label(feature),
+                    **{label: 100 * p for label, p in zip(transition_labels, profile["transitions"])},
+                    "Score": profile["score"],
+                    "Selected": feature in SEL,
+                }
+                for feature, profile in GA_REVISION["sensor_profile"].items()
+            ]).sort_values("Score", ascending=False),
+            column_config={
+                **{label: st.column_config.NumberColumn(format="%.1f%%") for label in transition_labels},
+                "Score": st.column_config.NumberColumn(format="%.4f"),
+            },
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.subheader("Validation Ablation of Selected Channels")
+        st.caption(
+            f"Validation Macro-F1 with all selected channels: {GA_REVISION['base_val_f1']:.4f}. "
+            "Δ is the full-mask score minus the score after removing one channel. "
+            "A positive Δ means the score fell after removal."
+        )
+        ablation = GA_REVISION["validation_ablation"]
+        if ablation:
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Removed Channel": _channel_label(row["feature"]),
+                        "Macro-F1 After Removal": row["without_f1"],
+                        "Δ Macro-F1": row["delta_f1"],
+                    }
+                    for row in ablation
+                ]).sort_values("Δ Macro-F1", ascending=False),
+                column_config={
+                    "Macro-F1 After Removal": st.column_config.NumberColumn(format="%.4f"),
+                    "Δ Macro-F1": st.column_config.NumberColumn(format="%+.4f"),
+                },
+                width="stretch",
+                hide_index=True,
+            )
+        else:
+            st.info("No channel could be removed while keeping an input for the occupancy model.")
 
 
 # ---------------------------------------------------------------------------
@@ -875,45 +1156,57 @@ elif page == "Prediction / Simulation":
 
     if mode == "Manual Sensor Input":
         st.caption(
-            f"Adjust sensor values manually or choose a realistic room preset. "
-            f"The sensor vector is repeated for `{SEQ_LEN}` time steps to form the RNN input window. "
-            f"Sensors marked with `★` are GA-selected features fed into the RNN."
+            "Presets set the inputs, not the prediction. "
+            f"The current inputs are repeated for {SEQ_LEN} time steps to form the model window."
         )
 
-        # Compute realistic presets directly from dataset class medians
-        preset_choice = st.selectbox(
-            "Load Realistic Room Preset (from Dataset Medians)",
-            ["Custom / Median", "Preset: Empty Room (0 Occupants)", "Preset: 1 Occupant", "Preset: 2 Occupants", "Preset: 3 Occupants (High Load)"],
-        )
-        if "0 Occupants" in preset_choice:
-            defaults = data_df[data_df[TARGET] == 0][FEATS].median().to_dict()
-        elif "1 Occupant" in preset_choice:
-            defaults = data_df[data_df[TARGET] == 1][FEATS].median().to_dict()
-        elif "2 Occupants" in preset_choice:
-            defaults = data_df[data_df[TARGET] == 2][FEATS].median().to_dict()
-        elif "3 Occupants" in preset_choice:
-            defaults = data_df[data_df[TARGET] == 3][FEATS].median().to_dict()
-        else:
+        preset_options = [
+            "Custom / Dataset Median",
+            "Preset: Empty Room (0 Occupants)",
+            "Preset: 1 Occupant",
+            "Preset: 2 Occupants",
+            "Preset: 3 Occupants (High Load)",
+        ]
+        preset_name = st.selectbox("Room Preset", preset_options)
+        preset_class = preset_options.index(preset_name) - 1
+        if preset_class < 0:
             defaults = data_df[FEATS].median().to_dict()
+        elif GA_REVISION is not None:
+            defaults = {
+                feature: GA_REVISION["sensor_profile"][feature]["by_occupancy"][preset_class]["median"]
+                for feature in FEATS
+            }
+            st.caption("Class presets use medians from the training data.")
+        else:
+            defaults = data_df.loc[data_df[TARGET] == preset_class, FEATS].median().to_dict()
 
         vals = {}
-        cols = st.columns(4)
-        for i, feat in enumerate(FEATS):
-            lo = float(data_df[feat].min())
-            hi = float(data_df[feat].max())
-            val = float(np.clip(defaults[feat], lo, hi))
-            label = f"★ {feat}" if feat in SEL else feat
-            if feat in ("S6_PIR", "S7_PIR"):
-                vals[feat] = float(cols[i % 4].selectbox(label, [0.0, 1.0], index=int(round(val))))
-            else:
-                vals[feat] = float(cols[i % 4].slider(label, lo, hi, val))
+        with st.expander("Sensor controls (★ used by the occupancy model)"):
+            cols = st.columns(4)
+            for i, feat in enumerate(FEATS):
+                lo = float(data_df[feat].min())
+                hi = float(data_df[feat].max())
+                val = float(np.clip(defaults[feat], lo, hi))
+                label = f"★ {_channel_label(feat)}" if feat in SEL else _channel_label(feat)
+                key = f"manual:{preset_class}:{feat}"
+                control = cols[i % 4]
+                if feat.endswith("_PIR"):
+                    vals[feat] = control.selectbox(
+                        label, [0.0, 1.0], index=int(round(val)), key=key,
+                        format_func=_motion_state,
+                    )
+                else:
+                    vals[feat] = control.slider(label, lo, hi, val, key=key)
 
         raw_window = pd.DataFrame([vals] * SEQ_LEN)
         pred_out = hybrid_predict_window(raw_window, model, FEATS, SEL, SEQ_LEN, scaler=scaler, scaler_params=scaler_params)
         fz = pred_out["hvac"]
         g = fz["guidance"]
 
+        _show_room_inspector(vals)
+
         st.divider()
+        st.subheader("Room-level Prediction")
         r1, r2, r3, r4 = st.columns(4)
         r1.metric("Predicted Occupancy Class", f"{pred_out['pred_class']} person(s)")
         r2.metric("Expected Occupancy (Σ p·k)", f"{pred_out['expected_occupancy']:.2f}")
@@ -1030,6 +1323,53 @@ elif page == "Model Comparison (A–E)":
     st.subheader("1. Quantitative Comparison Table (Models A–D vs. Dummy Baseline)")
     display_cols = ["Model", "n_features", "accuracy", "precision", "recall", "f1_macro", "mae_exp", "mape_exp"]
     st.dataframe(comp_df[display_cols], width="stretch", hide_index=True)
+
+    st.subheader("GA Variants on the Same Test Windows")
+    if GA_REVISION is None:
+        st.info(REVISION_REQUIRED)
+    else:
+        rows = GA_REVISION["comparison"]
+        variants = [row["variant"] for row in rows]
+        means = [row["f1_macro"] for row in rows]
+        deviations = [row["f1_macro_std"] for row in rows]
+        st.caption(
+            f"Each variant uses the same {GA_REVISION['common_test_samples']:,} blocked test windows and the same seeds. "
+            "Bars show mean test Macro-F1; whiskers show ±1 standard deviation across seeds. Blue marks the deployed GA."
+        )
+        fig_variants = go.Figure(go.Bar(
+            x=variants,
+            y=means,
+            error_y=dict(type="data", array=deviations, visible=True),
+            marker_color=["#94A3B8", "#94A3B8", "#2563EB"],
+            text=[f"{m:.4f}" for m in means],
+            textposition="outside",
+            textfont=dict(color="#0F172A", size=13),
+            cliponaxis=False,
+            customdata=[[row["f1_macro_std"], row["n_features"], row["lambda"], row["beta"]] for row in rows],
+            hovertemplate=(
+                "%{x}<br>Test Macro-F1: %{y:.4f} ± %{customdata[0]:.4f}"
+                "<br>Channels: %{customdata[1]}<br>λ: %{customdata[2]} · β: %{customdata[3]}<extra></extra>"
+            ),
+        ))
+        fig_variants.update_layout(
+            yaxis=dict(
+                title="Test Macro-F1",
+                range=[
+                    min(0, min(m - sd for m, sd in zip(means, deviations))),
+                    max(1.0, max(m + sd for m, sd in zip(means, deviations))) + 0.05,
+                ],
+                fixedrange=True,
+            ),
+            xaxis=dict(
+                tickvals=variants,
+                ticktext=["Original GA", "Tuned<br>lambda", "Tuned lambda<br>+ sensor score"],
+                tickangle=0,
+                fixedrange=True,
+            ),
+            height=320,
+            margin=dict(l=56, r=12, t=12, b=62),
+        )
+        st.plotly_chart(fig_variants, width="stretch", config={"displayModeBar": False})
 
     # Bar charts with error bars
     mdl_only = comp_num[~comp_num["Model"].str.startswith("Dummy")].copy()

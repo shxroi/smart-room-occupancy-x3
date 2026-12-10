@@ -13,7 +13,6 @@ from .config import (
     CLASS_NAMES,
     DATA_PATH,
     DEFAULT_HP,
-    GA_PARAMS,
     N_CLASSES,
     PROJECT_INFO,
     PSO_BOUNDS,
@@ -22,8 +21,8 @@ from .config import (
     get_experiment_config,
 )
 from .fuzzy_hvac import evaluate_fuzzy_hvac, fuzzy_decision
-from .ga_selector import run_ga_experiments
-from .preprocessing import load_dataset, make_windows, prepare_data_bundle
+from .ga_selector import run_ga_revision
+from .preprocessing import load_dataset, make_windows, prepare_data_bundle, valid_window_ends
 from .pso_optimizer import run_pso_experiments
 from .rnn_model import compute_all_metrics, evaluate_on_test, train_eval_rnn
 
@@ -133,12 +132,31 @@ def hybrid_predict_batch(
     return out
 
 
+def _validation_prediction_trend(model, bundle: dict, mask: np.ndarray, hp: dict, sensor_profile: dict) -> dict:
+    selected_idx = np.flatnonzero(mask)
+    feature_names = [bundle["features"][i] for i in selected_idx]
+    strongest = max(feature_names, key=lambda name: sensor_profile[name]["score"])
+    windows, _, ends = make_windows(
+        bundle["X_va"][:, selected_idx], bundle["y_va"], bundle["sid_va"], int(hp["seq_len"]),
+    )
+    expected = model.predict(windows, verbose=0) @ np.arange(N_CLASSES, dtype=float)
+    reading = bundle["va_df"][strongest].to_numpy(dtype=float)[ends]
+    if np.ptp(reading) == 0 or np.ptp(expected) == 0:
+        rho = None
+    else:
+        rho = float(pd.Series(reading).corr(pd.Series(expected), method="spearman"))
+    return {"feature": strongest, "rho": rho, "n_windows": len(ends)}
+
+
 def run_full_pipeline(
     fast_mode: bool = False,
     data_path: Path | str = DATA_PATH,
     artifacts_dir: Path | str = ARTIFACTS_DIR,
 ) -> dict:
     """Execute full hybrid pipeline (Preprocessing -> GA -> PSO -> Models A-E) and save artifacts."""
+    from tensorflow.config.experimental import enable_op_determinism
+
+    enable_op_determinism()
     artifacts_dir = Path(artifacts_dir)
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     exp_cfg = get_experiment_config(fast_mode=fast_mode)
@@ -153,7 +171,8 @@ def run_full_pipeline(
     all_mask = np.ones(len(features), dtype=int)
 
     print("\n=== 2. Genetic Algorithm (Sensor Selection) ===")
-    ga_summary = run_ga_experiments(bundle, exp_cfg["ga_cfg"], GA_PARAMS, DEFAULT_HP, verbose=True)
+    ga_summary, ga_variants, ga_revision = run_ga_revision(bundle, exp_cfg["ga_cfg"])
+    deployed_ga_params = ga_variants[-1][1]
     ga_mask = np.array(ga_summary["best_chromosome"], dtype=int)
     selected_features = ga_summary["selected_features"]
 
@@ -169,27 +188,45 @@ def run_full_pipeline(
     )
     hp_pso_all = pso_all_summary["best_hp"]
 
-    print("\n=== 5. Mandatory Comparative Experiments (Models A, B, C, D + Dummy) ===")
+    print("\n=== 5. Matched Test Comparison (Models A, B, C, D, Dummy and GA Variants) ===")
+    model_b = "B: GA + RNN"
+    model_d = "D: GA + PSO + RNN"
     configs = {
         "A: Baseline RNN": (all_mask, DEFAULT_HP),
-        "B: GA + RNN": (ga_mask, DEFAULT_HP),
+        model_b: (ga_mask, DEFAULT_HP),
         "C: PSO + RNN": (all_mask, hp_pso_all),
-        "D: GA + PSO + RNN": (ga_mask, hp_opt),
+        model_d: (ga_mask, hp_opt),
     }
+    variant_model_names = {}
+    for variant, params, summary in ga_variants:
+        if params["beta"]:
+            variant_model_names[variant] = model_b
+        else:
+            variant_model_names[variant] = variant
+            configs[variant] = (np.asarray(summary["best_chromosome"], dtype=int), DEFAULT_HP)
+
+    # A valid longest window guarantees valid shorter windows at the same endpoint.
+    common_ends = valid_window_ends(bundle["sid_te"], max(int(hp["seq_len"]) for _, hp in configs.values()))
+    ga_revision["common_test_samples"] = len(common_ends)
+    print(f"  Shared test endpoints: {len(common_ends)}", flush=True)
+
     metric_keys = ["accuracy", "precision", "recall", "f1_macro", "mae_cls", "mae_exp", "mape_cls", "mape_exp", "wape_cls"]
 
     comparison_rows = []
     comparison_num = []
     model_d_runs = []
+    ga_seed_f1 = {}
+    ga_model_names = set(variant_model_names.values())
 
     for model_name, (mask, hp) in configs.items():
         seed_metrics = []
-        print(f"  Training {model_name} across {len(exp_cfg['final_seeds'])} seeds (features={int(np.sum(mask))})...")
+        print(f"  Training {model_name} across {len(exp_cfg['final_seeds'])} seeds (features={int(np.sum(mask))})...", flush=True)
         for s in exp_cfg["final_seeds"]:
             val_f1, mdl, hist = train_eval_rnn(bundle, mask, hp, exp_cfg["final_epochs"], seed=s, final=True)
-            test_eval = evaluate_on_test(mdl, bundle, mask, hp)
+            test_eval = evaluate_on_test(mdl, bundle, mask, hp, test_ends=common_ends)
             seed_metrics.append(test_eval["metrics"])
-            if model_name == "D: GA + PSO + RNN":
+            print(f"    [Seed {s}] Macro-F1={test_eval['metrics']['f1_macro']:.4f}", flush=True)
+            if model_name == model_d:
                 model_d_runs.append(
                     {
                         "seed": int(s),
@@ -201,6 +238,11 @@ def run_full_pipeline(
                         "test_eval": test_eval,
                     }
                 )
+
+        if model_name in ga_model_names:
+            ga_seed_f1[model_name] = [m["f1_macro"] for m in seed_metrics]
+            if model_name != model_b:
+                continue
 
         row_str = {"Model": model_name, "n_features": int(np.sum(mask))}
         row_num = {"Model": model_name, "n_features": int(np.sum(mask))}
@@ -217,9 +259,24 @@ def run_full_pipeline(
             f"Rec={row_num['recall']:.4f} | Macro-F1={row_num['f1_macro']:.4f} | MAE(exp)={row_num['mae_exp']:.4f}"
         )
 
+    ga_comparison = []
+    for variant, params, summary in ga_variants:
+        seed_f1 = ga_seed_f1[variant_model_names[variant]]
+        ga_comparison.append({
+            "variant": variant,
+            "lambda": params["lam"],
+            "beta": params["beta"],
+            "n_features": len(summary["selected_features"]),
+            "f1_macro": float(np.mean(seed_f1)),
+            "f1_macro_std": float(np.std(seed_f1)),
+            "selected_features": summary["selected_features"],
+            "seed_f1": seed_f1,
+        })
+    ga_revision["comparison"] = ga_comparison
+
     # Dummy majority baseline
     maj_class = int(np.bincount(bundle["y_tr"]).argmax())
-    _, yt_dummy, _ = make_windows(bundle["X_te"], bundle["y_te"], bundle["sid_te"], DEFAULT_HP["seq_len"])
+    yt_dummy = bundle["y_te"][common_ends]
     dummy_m = compute_all_metrics(
         yt_dummy, np.full_like(yt_dummy, maj_class), np.full(len(yt_dummy), float(maj_class))
     )
@@ -242,6 +299,9 @@ def run_full_pipeline(
     print(
         f"\n=== 6. Best Model D Selected (seed={best_d['seed']}, val_f1={best_d['val_f1']:.4f}, "
         f"test_acc={best_test['metrics']['accuracy']:.4f}, test_f1={best_test['metrics']['f1_macro']:.4f}) ==="
+    )
+    ga_revision["prediction_trend"] = _validation_prediction_trend(
+        final_model, bundle, ga_mask, hp_opt, ga_revision["sensor_profile"],
     )
 
     print("\n=== 7. Evaluating Model E (GA + PSO + RNN + Fuzzy Mamdani HVAC) ===")
@@ -306,7 +366,8 @@ def run_full_pipeline(
             "final_hp": hp_opt,
             "pso_all_hp": hp_pso_all,
             "ga_cfg": exp_cfg["ga_cfg"],
-            "ga_params": GA_PARAMS,
+            "ga_params": deployed_ga_params,
+            "ga_revision": ga_revision,
             "ga_summary": {
                 "best_fitness": ga_summary["best_fitness"],
                 "mean_fitness": ga_summary["mean_fitness"],

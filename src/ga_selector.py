@@ -2,10 +2,62 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 
-from .config import DEFAULT_HP, GA_PARAMS
+from .config import (
+    CLASS_NAMES,
+    DEFAULT_HP,
+    GA_LAMBDA_TRIALS,
+    GA_LAMBDA_VAL_TOLERANCE,
+    GA_PARAMS,
+    GA_SENSOR_BETA,
+    SENSOR_GROUPS,
+    SEED,
+)
 from .rnn_model import train_eval_rnn
+
+
+def _sensor_profiles(data_bundle: dict) -> dict:
+    train = data_bundle["tr_df"]
+    class_rows = [data_bundle["y_tr"] == cls for cls in CLASS_NAMES]
+    profiles = {}
+    for feature in data_bundle["features"]:
+        readings = train[feature].to_numpy(dtype=float)
+        by_class = [np.sort(readings[rows]) for rows in class_rows]
+        stats = []
+        for values in by_class:
+            quantiles = np.quantile(values, [0, 0.25, 0.5, 0.75, 1]).tolist()
+            entry = {"n": len(values), **dict(zip(("min", "q1", "median", "q3", "max"), quantiles))}
+            if feature in SENSOR_GROUPS["PIR Motion (0/1)"]:
+                entry["active_rate"] = float(np.mean(values == 1))
+            stats.append(entry)
+
+        transitions = []
+        for low, high in zip(by_class, by_class[1:]):
+            # Ranks from each side of a tie count wins plus half the ties.
+            left = np.searchsorted(low, high, side="left")
+            right = np.searchsorted(low, high, side="right")
+            transitions.append(float((left + right).mean() / (2 * len(low))))
+        profiles[feature] = {
+            "score": max(0.0, 2 * min(transitions) - 1),
+            "transitions": transitions,
+            "by_occupancy": stats,
+        }
+    return profiles
+
+
+def _validation_evaluator(data_bundle: dict, base_hp: dict, epochs: int) -> Callable[[tuple[int, ...]], float]:
+    cache: dict[tuple[int, ...], float] = {}
+
+    def evaluate(mask: tuple[int, ...]) -> float:
+        if mask not in cache:
+            val_f1, _, _ = train_eval_rnn(data_bundle, mask, base_hp, epochs, seed=SEED)
+            cache[mask] = val_f1
+        return cache[mask]
+
+    return evaluate
 
 
 def init_population(pop_size: int, n_features: int, rng: np.random.Generator) -> np.ndarray:
@@ -41,17 +93,28 @@ def run_single_ga(
     ga_params: dict = GA_PARAMS,
     base_hp: dict = DEFAULT_HP,
     seed: int = 100,
+    *,
+    validation_f1: Callable[[tuple[int, ...]], float] | None = None,
+    sensor_scores: np.ndarray | None = None,
 ) -> dict:
     """Execute one independent GA run and return best chromosome, fitness, and convergence trace."""
     rng = np.random.default_rng(seed)
     n_features = len(data_bundle["features"])
+    if validation_f1 is None:
+        validation_f1 = _validation_evaluator(data_bundle, base_hp, ga_cfg["epochs"])
+    beta = ga_params.get("beta", 0.0)
+    if beta and sensor_scores is None:
+        raise ValueError("The sensor objective requires training sensor scores.")
     cache: dict[tuple[int, ...], float] = {}
 
     def evaluate_fitness(chrom: np.ndarray) -> float:
         key = tuple(int(x) for x in chrom)
         if key not in cache:
-            val_f1, _, _ = train_eval_rnn(data_bundle, chrom, base_hp, ga_cfg["epochs"], seed=42)
-            cache[key] = float(val_f1 - ga_params["lam"] * (sum(key) / n_features))
+            size = sum(key)
+            fitness = validation_f1(key) - ga_params["lam"] * (size / n_features)
+            if beta:
+                fitness += beta * (float(np.dot(chrom, sensor_scores)) / size)
+            cache[key] = fitness
         return cache[key]
 
     pop = init_population(ga_cfg["pop"], n_features, rng)
@@ -114,12 +177,20 @@ def run_ga_experiments(
     ga_params: dict = GA_PARAMS,
     base_hp: dict = DEFAULT_HP,
     verbose: bool = True,
+    *,
+    validation_f1: Callable[[tuple[int, ...]], float] | None = None,
+    sensor_scores: np.ndarray | None = None,
 ) -> dict:
     """Run multiple independent GA trials and summarize best, mean, std, and feature frequencies."""
     features = data_bundle["features"]
+    if validation_f1 is None:
+        validation_f1 = _validation_evaluator(data_bundle, base_hp, ga_cfg["epochs"])
     runs = []
     for r in range(ga_cfg["runs"]):
-        res = run_single_ga(data_bundle, ga_cfg, ga_params, base_hp, seed=100 + r)
+        res = run_single_ga(
+            data_bundle, ga_cfg, ga_params, base_hp, seed=100 + r,
+            validation_f1=validation_f1, sensor_scores=sensor_scores,
+        )
         runs.append(res)
         if verbose:
             print(
@@ -151,3 +222,60 @@ def run_ga_experiments(
         )
         print(f"  [GA selected ({len(selected_features)}/{len(features)})] {selected_features}")
     return summary
+
+
+def run_ga_revision(data_bundle: dict, ga_cfg: dict) -> tuple[dict, list[tuple[str, dict, dict]], dict]:
+    """Compare GA objectives using one cache of fixed-seed, unpenalized validation scores."""
+    profiles = _sensor_profiles(data_bundle)
+    evaluate = _validation_evaluator(data_bundle, DEFAULT_HP, ga_cfg["epochs"])
+    trials = []
+    outcomes = {}
+    for lam in GA_LAMBDA_TRIALS:
+        params = {**GA_PARAMS, "lam": lam}
+        print(f"  [Lambda sweep] lambda={lam:g}, beta=0", flush=True)
+        result = run_ga_experiments(data_bundle, ga_cfg, params, validation_f1=evaluate)
+        mask = tuple(result["best_chromosome"])
+        outcomes[lam] = (params, result)
+        trials.append({"lambda": lam, "val_f1": evaluate(mask), "n_features": sum(mask)})
+
+    best_val_f1 = max(trial["val_f1"] for trial in trials)
+    chosen = min(
+        (trial for trial in trials if trial["val_f1"] >= best_val_f1 - GA_LAMBDA_VAL_TOLERANCE),
+        key=lambda trial: (trial["n_features"], -trial["val_f1"], trial["lambda"]),
+    )
+    tuned_lam = chosen["lambda"]
+    deployed_params = {**GA_PARAMS, "lam": tuned_lam, "beta": GA_SENSOR_BETA}
+    print(f"  [Sensor objective] lambda={tuned_lam:g}, beta={GA_SENSOR_BETA:g}", flush=True)
+    sensor_scores = np.array([profiles[f]["score"] for f in data_bundle["features"]])
+    revised = run_ga_experiments(
+        data_bundle, ga_cfg, deployed_params, validation_f1=evaluate, sensor_scores=sensor_scores,
+    )
+    mask = tuple(revised["best_chromosome"])
+    base_val_f1 = evaluate(mask)
+    ablation = []
+    if sum(mask) > 1:
+        print("  [Validation ablation] Retraining with one selected channel removed at a time", flush=True)
+        for i, (feature, selected) in enumerate(zip(data_bundle["features"], mask)):
+            if selected:
+                without_f1 = evaluate(mask[:i] + (0,) + mask[i + 1:])
+                ablation.append({
+                    "feature": feature,
+                    "without_f1": without_f1,
+                    "delta_f1": base_val_f1 - without_f1,
+                })
+
+    variants = [
+        ("Original GA", *outcomes[GA_PARAMS["lam"]]),
+        ("Tuned lambda", *outcomes[tuned_lam]),
+        ("Tuned lambda + sensor score", deployed_params, revised),
+    ]
+    revision = {
+        "sensor_profile": profiles,
+        "lambda_trials": trials,
+        "lambda_val_tolerance": GA_LAMBDA_VAL_TOLERANCE,
+        "selected_lambda": tuned_lam,
+        "beta": GA_SENSOR_BETA,
+        "validation_ablation": ablation,
+        "base_val_f1": base_val_f1,
+    }
+    return revised, variants, revision

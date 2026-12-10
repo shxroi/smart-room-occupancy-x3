@@ -69,11 +69,20 @@ def _segments_to_indices(seg_list: list[tuple[int, int]], gap_ids: np.ndarray) -
     return idx, sid
 
 
-def make_windows(X: np.ndarray, y: np.ndarray, sid: np.ndarray, seq_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build sliding sequence windows of length seq_len strictly within continuous segment IDs."""
-    ends = np.arange(seq_len - 1, len(X))
-    valid = sid[ends - (seq_len - 1)] == sid[ends]
-    ends = ends[valid]
+def valid_window_ends(sid: np.ndarray, seq_len: int) -> np.ndarray:
+    """Find window endpoints inside a single continuous segment."""
+    ends = np.arange(seq_len - 1, len(sid))
+    return ends[sid[ends - (seq_len - 1)] == sid[ends]]
+
+
+def make_windows(
+    X: np.ndarray, y: np.ndarray, sid: np.ndarray, seq_len: int, *, ends: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build sliding windows at valid endpoints or a shared subset of them."""
+    if ends is None:
+        ends = valid_window_ends(sid, seq_len)
+    elif np.any(ends < seq_len - 1) or np.any(ends >= len(sid)) or np.any(sid[ends - seq_len + 1] != sid[ends]):
+        raise ValueError("Requested window endpoints must stay within continuous segments.")
     xs = np.stack([X[e - seq_len + 1 : e + 1] for e in ends]).astype("float32")
     return xs, y[ends], ends
 
