@@ -174,11 +174,20 @@ def compute_per_class_error(y_true: np.ndarray, y_pred: np.ndarray, exp_occ: np.
     return out
 
 
-def evaluate_on_test(model: keras.Model, data_bundle: dict, mask: np.ndarray | list[int], hp: dict) -> dict:
+def evaluate_on_test(
+    model: keras.Model,
+    data_bundle: dict,
+    mask: np.ndarray | list[int],
+    hp: dict,
+    *,
+    test_ends: np.ndarray | None = None,
+) -> dict:
     """Evaluate a trained SimpleRNN on the held-out test set."""
     idx = np.where(np.asarray(mask).astype(bool))[0]
     seq_len = int(hp["seq_len"])
-    Xt, yt, ends = make_windows(data_bundle["X_te"][:, idx], data_bundle["y_te"], data_bundle["sid_te"], seq_len)
+    Xt, yt, ends = make_windows(
+        data_bundle["X_te"][:, idx], data_bundle["y_te"], data_bundle["sid_te"], seq_len, ends=test_ends,
+    )
     proba = model.predict(Xt, verbose=0)
     pred = proba.argmax(axis=1)
     exp_occ = proba @ np.arange(N_CLASSES, dtype=float)

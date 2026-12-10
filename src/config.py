@@ -53,8 +53,12 @@ GA_PARAMS = {
     "mutation_rate": 0.05,
     "tournament_k": 3,
     "lam": 0.015,
+    "beta": 0.0,
     "min_delta": 1e-4,
 }
+GA_LAMBDA_TRIALS = (0.0, 0.005, GA_PARAMS["lam"], 0.03)
+GA_LAMBDA_VAL_TOLERANCE = 0.002
+GA_SENSOR_BETA = 0.005
 
 # Particle Swarm Optimization search space & swarm constants
 PSO_BATCHES = [16, 32, 64, 128]

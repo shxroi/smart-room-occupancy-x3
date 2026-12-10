@@ -20,7 +20,7 @@
 
 ## Problem Statement & Architecture
 
-Static HVAC control either wastes energy cooling empty rooms or compromises air quality in occupied spaces, while camera-based occupancy counting raises privacy concerns. This project estimates room occupancy (**0–3 occupants**) strictly from **16 non-intrusive environmental sensors** (Temperature, Light, Sound, CO₂, CO₂ Slope, and PIR motion) from the [UCI Room Occupancy Estimation Dataset (ID 864)](https://archive.ics.uci.edu/dataset/864/room+occupancy+estimation) and maps the estimate plus live CO₂ concentration into an explainable HVAC control level (**Minimum, Low, Medium, High**).
+Static HVAC control can waste energy in empty rooms or compromise air quality in occupied spaces. This project estimates **0–3 occupants** from **16 channels across seven non-intrusive sensor nodes** in the [UCI Room Occupancy Estimation Dataset (ID 864)](https://archive.ics.uci.edu/dataset/864/room+occupancy+estimation). The channels record temperature, light, sound, CO₂, a derived CO₂ slope, and PIR motion. Fuzzy inference maps the occupancy estimate and CO₂ concentration to an HVAC recommendation (**Minimum, Low, Medium, High**).
 
 ```text
 UCI Dataset (ID 864)
@@ -29,7 +29,7 @@ UCI Dataset (ID 864)
 Preprocessing (Chronological Sort → Gap-Aware Blocked Split → Train-Only StandardScaler → Class Weights)
    │
    ▼
-Genetic Algorithm (Binary Chromosome Sensor Selection)
+Genetic Algorithm (Train-Only Sensor Profiles → λ Sweep → Binary Channel Selection)
    │
    ▼
 Particle Swarm Optimization (5D SimpleRNN Hyperparameter Tuning: lr, units, dropout, seq_len, batch)
@@ -64,11 +64,11 @@ smart-room-occupancy-x3/
 ├── data/
 │   └── Occupancy_Estimation.csv    # Original UCI ID 864 dataset
 ├── notebooks/
-│   └── X3_Smart_Room_Occupancy_Hybrid_AI.ipynb  # Clean, bug-fixed end-to-end notebook
+│   └── X3_Smart_Room_Occupancy_Hybrid_AI.ipynb  # Read or regenerate the canonical experiment artifacts
 ├── src/
 │   ├── config.py                   # Centralized settings, team info, search spaces
 │   ├── preprocessing.py            # Gap-aware blocked chronological split & scaling
-│   ├── ga_selector.py              # Genetic Algorithm for sensor selection
+│   ├── ga_selector.py              # Sensor profiles, λ sweep, and genetic feature selection
 │   ├── pso_optimizer.py            # Particle Swarm Optimization for RNN hyperparameters
 │   ├── rnn_model.py                # SimpleRNN architecture, training & evaluation metrics
 │   ├── fuzzy_hvac.py               # Mamdani Fuzzy Logic system for HVAC recommendations
@@ -83,25 +83,45 @@ smart-room-occupancy-x3/
 
 ## Experimental Summary (Models A–E)
 
-### Comparative Experiments (5 Independent Seeds, Blocked Chronological Split `N_BLOCKS = 36`)
+### GA fitness and sensor consistency
 
-| Model | Sensors | Accuracy | Macro Precision | Macro Recall | Macro F1-Score | MAE (Expected Occ) |
+`fitness = validation Macro-F1 − λ × selected_channels / total_channels + β × consistency`
+
+For each channel and each adjacent occupancy pair (`0→1`, `1→2`, `2→3`), estimate the probability that a randomly drawn reading from the higher class is greater. Ties count half. The channel score is `max(0, 2 × minimum_pair_probability − 1)`. The chromosome score averages the selected channels, including zero scores. All three probabilities and the chart distributions come from training data only. This rewards consistent increases without requiring every sensor or model prediction to increase.
+
+GA first tries `λ ∈ {0, 0.005, 0.015, 0.03}` with `β = 0`. Among the winning masks within `0.002` of the highest validation Macro-F1, it chooses the smallest subset, then higher validation Macro-F1, then smaller λ. The comparison holds the RNN hyperparameters, seeds, and test timestamps fixed for **Original GA** (`λ = 0.015`, `β = 0`), **Tuned lambda**, and **Tuned lambda + sensor score** (`β = 0.005`). Model D runs PSO on the revised GA subset.
+
+The validation drop-one table measures the Macro-F1 difference when a selected channel is removed. It answers a different question from the training consistency rank. The prediction trend reports a validation association, not a causal or monotonicity guarantee.
+
+### Bundled results (`--fast`, three seeds)
+
+All classification scores below use the same 1,185 eligible test timestamps from the 36-block split. Values are mean ± population standard deviation across seeds 1, 2, and 3.
+
+| GA variant | λ | β | Channels | Test Macro-F1 |
+|---|---:|---:|---:|---:|
+| Original GA | 0.015 | 0 | 8 | 0.9347 ± 0.0053 |
+| Tuned lambda | 0 | 0 | 8 | 0.9347 ± 0.0053 |
+| Tuned lambda + sensor score | 0 | 0.005 | 8 | 0.9347 ± 0.0053 |
+
+The four λ trials tied on validation Macro-F1 (`0.9866`) and channel count (eight), so the tie-break selected `λ = 0`. All three comparison variants selected the same channels. Adding the sensor score did not change test Macro-F1 in this run. The experiment does not establish a gain or rule out changes with a larger search budget.
+
+### Models A–E
+
+| Model | Channels | Accuracy | Macro Precision | Macro Recall | Macro F1-Score | MAE (Expected Occ) |
 |---|---:|---:|---:|---:|---:|---:|
-| **A: Baseline RNN** | 16 | `0.9829 ± 0.0022` | `0.9545 ± 0.0065` | `0.9343 ± 0.0081` | `0.9392 ± 0.0077` | `0.0273 ± 0.0092` |
-| **B: GA + RNN** | 10 | `0.9849 ± 0.0003` | `0.9563 ± 0.0022` | `0.9414 ± 0.0009` | `0.9439 ± 0.0010` | `0.0167 ± 0.0006` |
-| **C: PSO + RNN** | 16 | `0.9810 ± 0.0009` | `0.9440 ± 0.0059` | `0.9291 ± 0.0031` | `0.9310 ± 0.0034` | `0.0213 ± 0.0008` |
-| **D: GA + PSO + RNN** | 10 | `0.9824 ± 0.0018` | `0.9520 ± 0.0041` | `0.9337 ± 0.0068` | `0.9357 ± 0.0065` | `0.0189 ± 0.0024` |
-| *Dummy (Always 0)* | 0 | `0.8051` | `0.2013` | `0.2500` | `0.2230` | `0.4090` |
+| **A: Baseline RNN** | 16 | `0.9809 ± 0.0017` | `0.9429 ± 0.0060` | `0.9322 ± 0.0063` | `0.9304 ± 0.0064` | `0.0288 ± 0.0112` |
+| **B: GA + RNN** | 8 | `0.9817 ± 0.0016` | `0.9473 ± 0.0037` | `0.9373 ± 0.0049` | `0.9347 ± 0.0053` | `0.0206 ± 0.0025` |
+| **C: PSO + RNN** | 16 | `0.9767 ± 0.0045` | `0.9267 ± 0.0138` | `0.9172 ± 0.0159` | `0.9151 ± 0.0168` | `0.0278 ± 0.0058` |
+| **D: GA + PSO + RNN** | 8 | `0.9826 ± 0.0020` | `0.9486 ± 0.0056` | `0.9382 ± 0.0074` | `0.9366 ± 0.0075` | `0.0189 ± 0.0030` |
+| *Dummy (Always 0)* | 0 | `0.8051` | `0.2013` | `0.2500` | `0.2230` | `0.4025` |
 
-### Optimization & Model E (Fuzzy HVAC) Highlights
+On the training split, `S5_CO2` had the highest consistency score (`0.4521`). It was not selected for the RNN in this run and still feeds Fuzzy HVAC. The largest validation drop among selected channels came from removing `S2_Light` (`−0.1731` Macro-F1 in the GA-stage fit).
 
-- **GA Sensor Selection (3 independent runs):** Best fitness `0.9821` | Mean `0.9780 ± 0.0031` — selected **10/16 sensors** (**37.5% reduction**) covering all five modalities: `S3_Temp, S4_Temp, S1_Light, S2_Light, S3_Light, S4_Light, S2_Sound, S3_Sound, S5_CO2, S7_PIR`.
-- **PSO Hyperparameter Optimization (3 independent runs on GA sensors):** Best val Macro-F1 `0.9975` | Mean `0.9960 ± 0.0011` — optimal HP: `lr=0.00118`, `units=48`, `dropout=0.125`, `seq_len=7`, `batch=16`.
-- **Model E (GA + PSO + RNN + Fuzzy Mamdani HVAC):**
-  - HVAC Label Agreement vs. Ground-Truth Reference: **`98.50%`**
-  - Within ±1 HVAC Level: **`100.00%`**
-  - HVAC Score MAE: **`0.27 / 100`** (`under-provision: 0.08%`, `over-provision: 1.43%`)
-  - Monotonic HVAC Escalation (Occupancy `0 → 1 → 2 → 3`): **`True`** (`13.32 → 36.46 → 73.45 → 75.83`)
+### Optimization and HVAC
+
+- **GA sensor selection (three runs):** Best fitness `0.9867`, mean `0.9819 ± 0.0040`. The final mask uses eight of 16 channels: `S2_Temp`, `S1_Light`, `S2_Light`, `S3_Light`, `S4_Light`, `S1_Sound`, `S3_Sound`, `S7_PIR`.
+- **PSO on the revised GA channels (three runs):** Best validation Macro-F1 `0.9945`, mean `0.9910 ± 0.0025`. Hyperparameters: `lr=0.000399`, `units=88`, `dropout=0.0521`, `seq_len=11`, `batch=16`.
+- **Model E:** The HVAC level agreed with the fuzzy reference computed from recorded occupancy and CO₂ on `98.4%` of test windows. All predictions were within one level. HVAC score MAE was `0.27 / 100`. The mean HVAC score increased across the four recorded occupancy classes.
 
 ---
 
@@ -126,6 +146,8 @@ python train_pipeline.py
 # Or fast verification mode:
 python train_pipeline.py --fast
 ```
+
+In **Prediction / Simulation → Manual Sensor Input**, choose a room preset, adjust the sensor controls, and select a channel to inspect. The [lab schematic](https://spcrc.iiit.ac.in/blog/posts/8_dataset_occupancy.html#sensor-node-placement) shows the seven nodes and current readings, not occupant locations. The adjacent chart shows the selected channel by recorded occupancy on the training split. For PIR, it shows the fraction of readings with detected motion. The chart stacks below the schematic on narrow screens. **GA Optimization** shows the fitness components, λ trials, and validation ablation. **Model Comparison (A–E)** shows the three-variant Macro-F1 chart below the results table.
 
 ---
 
