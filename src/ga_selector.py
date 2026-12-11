@@ -13,10 +13,12 @@ from .config import (
     GA_LAMBDA_VAL_TOLERANCE,
     GA_PARAMS,
     GA_SENSOR_BETA,
+    GA_OBJECTIVE_TRIALS,
     SENSOR_GROUPS,
     SEED,
 )
 from .rnn_model import train_eval_rnn
+from .sensor_characteristics import characterize_sensors, fitness_components
 
 
 def _sensor_profiles(data_bundle: dict) -> dict:
@@ -96,6 +98,7 @@ def run_single_ga(
     *,
     validation_f1: Callable[[tuple[int, ...]], float] | None = None,
     sensor_scores: np.ndarray | None = None,
+    redundancy: np.ndarray | None = None,
 ) -> dict:
     """Execute one independent GA run and return best chromosome, fitness, and convergence trace."""
     rng = np.random.default_rng(seed)
@@ -105,16 +108,16 @@ def run_single_ga(
     beta = ga_params.get("beta", 0.0)
     if beta and sensor_scores is None:
         raise ValueError("The sensor objective requires training sensor scores.")
+    if ga_params.get("gamma", 0) and redundancy is None:
+        raise ValueError("The redundancy objective requires training correlations.")
     cache: dict[tuple[int, ...], float] = {}
 
     def evaluate_fitness(chrom: np.ndarray) -> float:
         key = tuple(int(x) for x in chrom)
         if key not in cache:
-            size = sum(key)
-            fitness = validation_f1(key) - ga_params["lam"] * (size / n_features)
-            if beta:
-                fitness += beta * (float(np.dot(chrom, sensor_scores)) / size)
-            cache[key] = fitness
+            cache[key] = fitness_components(
+                chrom, validation_f1(key), ga_params, sensor_scores, redundancy,
+            )["fitness"]
         return cache[key]
 
     pop = init_population(ga_cfg["pop"], n_features, rng)
@@ -180,6 +183,7 @@ def run_ga_experiments(
     *,
     validation_f1: Callable[[tuple[int, ...]], float] | None = None,
     sensor_scores: np.ndarray | None = None,
+    redundancy: np.ndarray | None = None,
 ) -> dict:
     """Run multiple independent GA trials and summarize best, mean, std, and feature frequencies."""
     features = data_bundle["features"]
@@ -189,7 +193,7 @@ def run_ga_experiments(
     for r in range(ga_cfg["runs"]):
         res = run_single_ga(
             data_bundle, ga_cfg, ga_params, base_hp, seed=100 + r,
-            validation_f1=validation_f1, sensor_scores=sensor_scores,
+            validation_f1=validation_f1, sensor_scores=sensor_scores, redundancy=redundancy,
         )
         runs.append(res)
         if verbose:
@@ -250,6 +254,29 @@ def run_ga_revision(data_bundle: dict, ga_cfg: dict) -> tuple[dict, list[tuple[s
     revised = run_ga_experiments(
         data_bundle, ga_cfg, deployed_params, validation_f1=evaluate, sensor_scores=sensor_scores,
     )
+    legacy_params, legacy_result = deployed_params, revised
+    characteristics = characterize_sensors(data_bundle)
+    relevance = np.asarray(characteristics["scores"])
+    redundancy = np.asarray(characteristics["redundancy"])
+    # Predeclared sensitivity trials, selected strictly using validation F1.
+    candidates = [("Tuned lambda", *outcomes[tuned_lam])]
+    candidates.append(("Tuned lambda + sensor score", legacy_params, legacy_result))
+    objective_trials = []
+    for beta, gamma in GA_OBJECTIVE_TRIALS:
+        params = {**GA_PARAMS, "lam": tuned_lam, "beta": beta, "gamma": gamma,
+                  "objective": "heterogeneous"}
+        name = f"Sensor relevance beta={beta:g}, gamma={gamma:g}"
+        result = run_ga_experiments(data_bundle, ga_cfg, params,
+            validation_f1=evaluate, sensor_scores=relevance, redundancy=redundancy)
+        candidates.append((name, params, result))
+    for name, params, result in candidates:
+        candidate_mask = tuple(result["best_chromosome"])
+        objective_trials.append({"variant": name, "val_f1": evaluate(candidate_mask),
+                                 "n_features": sum(candidate_mask), "beta": params["beta"],
+                                 "gamma": params.get("gamma", 0)})
+    winner = max(range(len(candidates)), key=lambda i: (
+        objective_trials[i]["val_f1"], -objective_trials[i]["n_features"], -i))
+    deployed_name, deployed_params, revised = candidates[winner]
     mask = tuple(revised["best_chromosome"])
     base_val_f1 = evaluate(mask)
     ablation = []
@@ -266,15 +293,23 @@ def run_ga_revision(data_bundle: dict, ga_cfg: dict) -> tuple[dict, list[tuple[s
 
     variants = [
         ("Original GA", *outcomes[GA_PARAMS["lam"]]),
-        ("Tuned lambda", *outcomes[tuned_lam]),
-        ("Tuned lambda + sensor score", deployed_params, revised),
+        *[candidate for i, candidate in enumerate(candidates) if i != winner],
+        candidates[winner],  # Pipeline deploys the last entry, selected without test scores.
     ]
     revision = {
         "sensor_profile": profiles,
         "lambda_trials": trials,
         "lambda_val_tolerance": GA_LAMBDA_VAL_TOLERANCE,
         "selected_lambda": tuned_lam,
-        "beta": GA_SENSOR_BETA,
+        "beta": deployed_params["beta"],
+        "objective_version": 2,
+        "characteristics": characteristics,
+        "objective_trials": objective_trials,
+        "deployed_variant": deployed_name,
+        "fitness_components": fitness_components(mask, base_val_f1, deployed_params,
+            relevance if deployed_params.get("objective") == "heterogeneous" else
+            (sensor_scores if deployed_params["beta"] else None),
+            redundancy if deployed_params.get("objective") == "heterogeneous" else None),
         "validation_ablation": ablation,
         "base_val_f1": base_val_f1,
     }

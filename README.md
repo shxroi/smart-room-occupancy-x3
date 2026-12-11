@@ -93,7 +93,64 @@ GA first tries `λ ∈ {0, 0.005, 0.015, 0.03}` with `β = 0`. Among the winning
 
 The validation drop-one table measures the Macro-F1 difference when a selected channel is removed. It answers a different question from the training consistency rank. The prediction trend reports a validation association, not a causal or monotonicity guarantee.
 
-### Bundled results (`--fast`, three seeds)
+### Revised sensor-characteristic experiments
+
+The chromosome remains binary: a gene controls whether a channel is included, not
+its measured value or power state. The RNN still receives standardized measurements.
+The revised training pipeline compares the existing objectives with:
+
+`fitness = validation Macro-F1 − λ × k/d + β × mean relevance − γ × mean redundancy`
+
+- Relevance is training-only `I(channel; occupancy) / H(occupancy)`, clipped to
+  `[0, 1]`. PIR uses discrete mutual information; other measured channels use the
+  continuous estimator. Light is treated as measured intensity despite its integer
+  recording resolution. Decreasing and non-monotonic associations can contribute.
+- Redundancy is mean absolute Spearman correlation over unique selected pairs
+  (zero for a single channel). This catches rank-related overlap, not every form
+  of nonlinear dependence. Neither score measures causality or hardware power cost.
+- Predeclared `(β, γ)` trials are `(0.005, 0)`, `(0.005, 0.005)`, `(0.015, 0.005)`.
+  After the λ sweep, candidates include tuned GA, the previous increasing-sensor
+  bonus, and all three new objectives. The highest unpenalized validation F1 wins;
+  ties favor fewer channels, then earlier candidates. Test results never choose
+  the winner. A new objective is not automatically preferred over the baseline.
+- Twelve experiments train each characteristic alone and remove each from the
+  full input: temperature, light, sound, CO₂ concentration, CO₂ slope, and PIR.
+  They share baseline RNN hyperparameters, seeds, and test endpoints with Model A.
+  These experiments measure predictive utility rather than simulated physical
+  sensor failure. They do not guarantee transfer to another room.
+
+Per-class distributions and drop-one-channel analysis remain available. Associations
+use only training data, while validation selects objectives. The existing blocked
+split is retained; this is not a separately collected future deployment test.
+
+**Use full training for the final report:** five seeds, up to 45 final epochs,
+GA population 10 / seven generations, and PSO swarm eight / six iterations.
+Early stopping may finish before those maxima. `--fast` is for diagnostics.
+
+```powershell
+# Full training; generates revised experiments and updates dashboard artifacts
+.\.venv\Scripts\python.exe train_pipeline.py
+
+# Alternatively, preserve bundled artifacts while evaluating a separate run
+.\.venv\Scripts\python.exe train_pipeline.py --artifacts-dir artifacts_full
+```
+
+The dashboard reads `artifacts/`; a separate output folder is not loaded automatically.
+Results record the complete experiment budget. The modality experiments add 60
+final fits in full mode, so retraining can take substantially longer.
+
+The simulation now has **3D / 2D** views. Drag the 3D room to rotate, scroll to zoom,
+and hover over nodes for readings. Person markers illustrate the predicted count;
+their positions and node heights are schematic. HVAC is a recommendation, not a
+physical cooling simulation. The camera orientation persists when inputs change.
+
+Methods: [scikit-learn mutual information](https://scikit-learn.org/stable/modules/generated/sklearn.feature_selection.mutual_info_classif.html),
+[UCI sensor descriptions](https://archive.ics.uci.edu/dataset/864/room+occupancy+estimation).
+
+### Bundled results from the previous revision (`--fast`, three seeds)
+
+The following tables describe the committed model, not a completed run of the new
+sensor-characteristic experiments. The dashboard labels the loaded training mode.
 
 All classification scores below use the same 1,185 eligible test timestamps from the 36-block split. Values are mean ± population standard deviation across seeds 1, 2, and 3.
 

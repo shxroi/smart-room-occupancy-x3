@@ -25,6 +25,7 @@ from .ga_selector import run_ga_revision
 from .preprocessing import load_dataset, make_windows, prepare_data_bundle, valid_window_ends
 from .pso_optimizer import run_pso_experiments
 from .rnn_model import compute_all_metrics, evaluate_on_test, train_eval_rnn
+from .sensor_characteristics import modality_masks
 
 
 def _to_python(obj):
@@ -199,11 +200,17 @@ def run_full_pipeline(
     }
     variant_model_names = {}
     for variant, params, summary in ga_variants:
-        if params["beta"]:
+        if variant == ga_revision["deployed_variant"]:
             variant_model_names[variant] = model_b
         else:
             variant_model_names[variant] = variant
             configs[variant] = (np.asarray(summary["best_chromosome"], dtype=int), DEFAULT_HP)
+
+    sensor_experiments = {}
+    for modality, mask in modality_masks(features).items():
+        for label, experiment_mask in [(f"Only {modality}", mask), (f"Without {modality}", 1 - mask)]:
+            sensor_experiments[label] = experiment_mask
+            configs[label] = (experiment_mask, DEFAULT_HP)
 
     # A valid longest window guarantees valid shorter windows at the same endpoint.
     common_ends = valid_window_ends(bundle["sid_te"], max(int(hp["seq_len"]) for _, hp in configs.values()))
@@ -216,6 +223,7 @@ def run_full_pipeline(
     comparison_num = []
     model_d_runs = []
     ga_seed_f1 = {}
+    sensor_results = []
     ga_model_names = set(variant_model_names.values())
 
     for model_name, (mask, hp) in configs.items():
@@ -239,6 +247,18 @@ def run_full_pipeline(
                     }
                 )
 
+        if model_name == "A: Baseline RNN":
+            baseline_seed_f1 = np.array([m["f1_macro"] for m in seed_metrics])
+        if model_name in sensor_experiments:
+            differences = np.array([m["f1_macro"] for m in seed_metrics]) - baseline_seed_f1
+            sensor_results.append({"experiment": model_name, "n_features": int(mask.sum()),
+                "selected_features": [f for f, selected in zip(features, mask) if selected],
+                "seed_f1": [m["f1_macro"] for m in seed_metrics],
+                "f1_macro": float(np.mean([m["f1_macro"] for m in seed_metrics])),
+                "f1_macro_std": float(np.std([m["f1_macro"] for m in seed_metrics])),
+                "delta_vs_all_channels": float(differences.mean()),
+                "paired_delta_std": float(differences.std())})
+            continue
         if model_name in ga_model_names:
             ga_seed_f1[model_name] = [m["f1_macro"] for m in seed_metrics]
             if model_name != model_b:
@@ -266,6 +286,7 @@ def run_full_pipeline(
             "variant": variant,
             "lambda": params["lam"],
             "beta": params["beta"],
+            "gamma": params.get("gamma", 0),
             "n_features": len(summary["selected_features"]),
             "f1_macro": float(np.mean(seed_f1)),
             "f1_macro_std": float(np.std(seed_f1)),
@@ -273,6 +294,7 @@ def run_full_pipeline(
             "seed_f1": seed_f1,
         })
     ga_revision["comparison"] = ga_comparison
+    ga_revision["sensor_experiments"] = sensor_results
 
     # Dummy majority baseline
     maj_class = int(np.bincount(bundle["y_tr"]).argmax())
@@ -353,6 +375,7 @@ def run_full_pipeline(
         {
             "project_info": PROJECT_INFO,
             "fast_mode": exp_cfg["fast_mode"],
+            "experiment_config": exp_cfg,
             "dataset_profile": profile,
             "features": features,
             "selected": selected_features,

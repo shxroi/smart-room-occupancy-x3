@@ -59,6 +59,8 @@ GA_PARAMS = {
 GA_LAMBDA_TRIALS = (0.0, 0.005, GA_PARAMS["lam"], 0.03)
 GA_LAMBDA_VAL_TOLERANCE = 0.002
 GA_SENSOR_BETA = 0.005
+# Predeclared (relevance bonus, redundancy penalty) sensitivity experiments.
+GA_OBJECTIVE_TRIALS = ((0.005, 0.0), (0.005, 0.005), (0.015, 0.005))
 
 # Particle Swarm Optimization search space & swarm constants
 PSO_BATCHES = [16, 32, 64, 128]

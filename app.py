@@ -31,6 +31,7 @@ from src.fuzzy_hvac import (
 )
 from src.hybrid_pipeline import hybrid_predict_batch, hybrid_predict_window
 from src.rnn_model import build_rnn
+from src.room_visualization import room_figure
 
 st.set_page_config(
     page_title="Smart Room Occupancy – Kelompok X3",
@@ -231,6 +232,10 @@ st.sidebar.markdown(
 )
 st.sidebar.divider()
 st.sidebar.caption("Institut Teknologi Kalimantan (ITK)\nGasal 2026/2027")
+if R.get("fast_mode"):
+    st.sidebar.warning("Loaded model: fast training run. Full training results have not been loaded.")
+else:
+    st.sidebar.caption("Loaded model: full training budget.")
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +345,7 @@ def _sensor_distribution(feature: str, live_value: float, by_occupancy: list[dic
     return fig
 
 
-def _show_room_inspector(vals: dict[str, float]) -> None:
+def _show_room_inspector(vals: dict[str, float], prediction: dict) -> None:
     with st.container(key="room_inspector"):
         channel = st.selectbox("Sensor channel to inspect", FEATS, index=FEATS.index("S5_CO2"), format_func=_channel_label)
         plan, graph = st.columns([1, 1.2])
@@ -350,7 +355,12 @@ def _show_room_inspector(vals: dict[str, float]) -> None:
                 "4.6 m × 6 m · "
                 "[Original lab plan (IIIT Hyderabad)](https://spcrc.iiit.ac.in/blog/img/post/8_dataset_occupancy/occupancy.png)"
             )
-            st.html(_room_plan(vals, channel))
+            view = st.radio("Room view", ["3D", "2D"], horizontal=True)
+            if view == "3D":
+                st.plotly_chart(room_figure(vals, channel, SEL, prediction), width="stretch", key="room_3d")
+                st.caption("Drag to rotate; scroll to zoom. People show the predicted count, not measured locations. Heights are illustrative. HVAC is a recommendation, not measured cooling.")
+            else:
+                st.html(_room_plan(vals, channel))
         with graph:
             st.markdown("#### Training readings by recorded occupancy")
             live_reading = _channel_reading(channel, vals[channel])
@@ -667,15 +677,27 @@ elif page == "Dataset Explorer":
 # ---------------------------------------------------------------------------
 elif page == "GA Optimization":
     st.title("Genetic Algorithm (GA) — Sensor Selection")
-    st.markdown(f"Each of the {len(FEATS)} channel genes is either `1` (selected) or `0` (excluded).")
+    st.markdown(f"Each of the {len(FEATS)} channel genes is either `1` (selected) or `0` (excluded). These are selection flags, not sensor readings or power states. Measured values remain continuous; PIR records binary motion.")
     if GA_REVISION is None:
         st.caption("These artifacts use the original GA objective, with no channel-score bonus.")
         st.latex(r"\mathrm{Fitness}=F_{\mathrm{val}}-\lambda\,k/d")
         st.info(REVISION_REQUIRED)
+    elif R["ga_params"].get("objective") == "heterogeneous":
+        st.latex(r"\mathrm{Fitness}=F_{\mathrm{val}}-\lambda k/d+\beta\overline{I(X_j;Y)/H(Y)}-\gamma\overline{|\rho_{ij}|}")
+        st.caption("Training-only mutual information treats PIR as discrete and other readings as continuous. The redundancy penalty uses mean absolute Spearman correlation between selected pairs. Neither term assumes readings must increase with occupancy.")
     else:
         st.latex(r"\mathrm{Fitness}=F_{\mathrm{val}}-\lambda\,k/d+\beta\,\bar{s}_{\mathrm{selected}}")
         st.caption("The mean channel score includes zeros and uses training data only.")
     st.caption(r"$F_{\mathrm{val}}$ is validation Macro-F1, $k$ is the number of selected channels, and $d$ is the total.")
+
+    if GA_REVISION and GA_REVISION.get("objective_version") == 2:
+        st.subheader("Sensor characteristics and fitness experiments")
+        st.caption(f"Deployed objective: {GA_REVISION['deployed_variant']}. Selection uses validation F1; test scores are reporting only.")
+        st.dataframe(pd.DataFrame(GA_REVISION["characteristics"]["rows"]), hide_index=True)
+        st.dataframe(pd.DataFrame(GA_REVISION["objective_trials"]), hide_index=True)
+        st.write("Selected-mask fitness components", GA_REVISION["fitness_components"])
+    else:
+        st.info("Sensor-type fitness experiments are ready in the training pipeline. Retrain to populate their results; this model still uses the previous objective.")
 
     ga_sum = R["ga_summary"]
     c1, c2, c3, c4 = st.columns(4)
@@ -700,6 +722,7 @@ elif page == "GA Optimization":
         ]
         if GA_REVISION is not None:
             cfg_rows.append({"Parameter": "Channel Score Weight (β)", "Value": str(R["ga_params"]["beta"])})
+            cfg_rows.append({"Parameter": "Redundancy Penalty (γ)", "Value": str(R["ga_params"].get("gamma", 0))})
         st.dataframe(pd.DataFrame(cfg_rows), width="stretch", hide_index=True)
 
     with col_runs:
@@ -1203,7 +1226,7 @@ elif page == "Prediction / Simulation":
         fz = pred_out["hvac"]
         g = fz["guidance"]
 
-        _show_room_inspector(vals)
+        _show_room_inspector(vals, pred_out)
 
         st.divider()
         st.subheader("Room-level Prediction")
@@ -1340,7 +1363,7 @@ elif page == "Model Comparison (A–E)":
             x=variants,
             y=means,
             error_y=dict(type="data", array=deviations, visible=True),
-            marker_color=["#94A3B8", "#94A3B8", "#2563EB"],
+            marker_color=["#2563EB" if v == GA_REVISION.get("deployed_variant", "Tuned lambda + sensor score") else "#94A3B8" for v in variants],
             text=[f"{m:.4f}" for m in means],
             textposition="outside",
             textfont=dict(color="#0F172A", size=13),
@@ -1362,7 +1385,7 @@ elif page == "Model Comparison (A–E)":
             ),
             xaxis=dict(
                 tickvals=variants,
-                ticktext=["Original GA", "Tuned<br>lambda", "Tuned lambda<br>+ sensor score"],
+                ticktext=variants,
                 tickangle=0,
                 fixedrange=True,
             ),
@@ -1370,6 +1393,13 @@ elif page == "Model Comparison (A–E)":
             margin=dict(l=56, r=12, t=12, b=62),
         )
         st.plotly_chart(fig_variants, width="stretch", config={"displayModeBar": False})
+
+    st.subheader("Experiments by sensor characteristic")
+    if GA_REVISION and GA_REVISION.get("sensor_experiments"):
+        st.caption("Each sensor type alone, then all channels except that type. Same baseline RNN hyperparameters, seeds, and test timestamps as Model A. Differences measure predictive utility, not causal effects.")
+        st.dataframe(pd.DataFrame(GA_REVISION["sensor_experiments"]), hide_index=True)
+    else:
+        st.info("Run full training to generate temperature, light, sound, CO₂ level, CO₂ slope, and PIR experiments.")
 
     # Bar charts with error bars
     mdl_only = comp_num[~comp_num["Model"].str.startswith("Dummy")].copy()
