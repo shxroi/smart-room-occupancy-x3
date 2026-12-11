@@ -347,7 +347,10 @@ def _sensor_distribution(feature: str, live_value: float, by_occupancy: list[dic
 
 def _show_room_inspector(vals: dict[str, float], prediction: dict) -> None:
     with st.container(key="room_inspector"):
-        channel = st.selectbox("Sensor channel to inspect", FEATS, index=FEATS.index("S5_CO2"), format_func=_channel_label)
+        channel = st.selectbox(
+            "Sensor channel to inspect", FEATS, index=FEATS.index("S5_CO2"), format_func=_channel_label,
+            help="Memilih kanal untuk disorot pada denah dan grafik distribusi training. Pilihan ini tidak mengubah input sensor atau kanal hasil GA.",
+        )
         plan, graph = st.columns([1, 1.2])
         with plan:
             st.markdown("#### Lab sensor layout")
@@ -451,6 +454,10 @@ if page == "Project Overview":
     k2.metric("GA Selected Sensors", f"{len(SEL)} / {len(FEATS)}", f"{(1 - len(SEL)/len(FEATS))*100:.1f}% reduction")
     k3.metric("Test Macro-F1 (Model D)", f"{R['test_metrics']['f1_macro']:.4f}", f"Acc: {R['test_metrics']['accuracy']*100:.2f}%")
     k4.metric("HVAC Agreement (Model E)", f"{R['model_e']['label_agreement_pct']:.1f}%", f"±1 Level: {R['model_e']['within_one_level_pct']:.1f}%")
+    st.caption(
+        "Cara membaca: GA memilih kanal, PSO mencari pengaturan RNN, lalu fuzzy mengubah prediksi menjadi saran HVAC. "
+        "Reduction menunjukkan pengurangan jumlah kanal input; Macro-F1 merangkum kinerja dengan bobot sama untuk setiap kelas."
+    )
 
     col_left, col_right = st.columns([1.3, 1])
     with col_left:
@@ -515,6 +522,10 @@ elif page == "Dataset Explorer":
     c3.metric("Missing Values", f"{prof['missing_values']}")
     c4.metric("Median Interval", f"{prof['median_interval_sec']:.0f} sec")
     c5.metric("Imbalance Ratio", f"{prof['imbalance_ratio']:.1f}x")
+    st.caption(
+        "Ringkasan ini dihitung dari seluruh dataset bersih. Imbalance Ratio membandingkan jumlah sampel kelas terbesar "
+        "dengan terkecil; semakin besar nilainya, semakin tidak seimbang datanya."
+    )
 
     st.info(
         f"**Recording Period:** `{prof['start_time']}` → `{prof['end_time']}` · "
@@ -570,6 +581,7 @@ elif page == "Dataset Explorer":
             "Select sensors to visualize alongside Room Occupancy Count",
             options=FEATS,
             default=["S1_Temp", "S1_Light", "S1_Sound", "S5_CO2"],
+            help="Hanya memilih kanal yang digambar. Tidak mengubah sensor yang digunakan model atau hasil training.",
         )
         max_idx = len(data_df) - 1
         start_i, end_i = st.slider(
@@ -578,6 +590,7 @@ elif page == "Dataset Explorer":
             max_value=max_idx,
             value=(0, min(2500, max_idx)),
             step=100,
+            help="Pilih indeks awal dan akhir baris untuk grafik; kedua ujung termasuk. KPI dataset tetap memakai seluruh data.",
         )
         sub = data_df.iloc[start_i:end_i + 1]
         if selected_sensors:
@@ -667,6 +680,7 @@ elif page == "Dataset Explorer":
             st.dataframe(pd.DataFrame(blk_rows), width="stretch", hide_index=True)
 
     with tab_stats:
+        st.caption("Setiap baris adalah satu variabel: count = jumlah data, mean = rata-rata, std = sebaran, 50% = median, dan min/max = nilai terendah/tertinggi yang tercatat.")
         st.dataframe(data_df[FEATS + [TARGET]].describe().T.round(3), width="stretch")
         with st.expander("Preview First 20 Rows of Clean Dataset"):
             st.dataframe(data_df.drop(columns=["datetime"]).head(20), width="stretch")
@@ -705,6 +719,10 @@ elif page == "GA Optimization":
     c2.metric("Mean Fitness", f"{ga_sum['mean_fitness']:.4f}")
     c3.metric("Std Fitness", f"{ga_sum['std_fitness']:.4f}")
     c4.metric("Selected Sensors", f"{len(SEL)} / {len(FEATS)}")
+    st.caption(
+        "Fitness adalah skor untuk membandingkan kombinasi kanal, bukan test accuracy. Best, Mean, dan Std merangkum "
+        "pemenang tiap run; frekuensi pemilihan di bawah menunjukkan seberapa sering kanal dipilih antar-run."
+    )
 
     col_cfg, col_runs = st.columns([1, 1.4])
     with col_cfg:
@@ -884,6 +902,7 @@ elif page == "PSO Optimization":
         "PSO Experiment View",
         ["Model D: PSO on GA-Selected Sensors (Final)", "Model C: PSO on All 16 Sensors (Comparison)"],
         horizontal=True,
+        help="Mengganti hasil eksperimen yang ditampilkan. Tidak menjalankan training baru atau mengganti model final yang dipakai simulasi.",
     )
     if exp_choice.startswith("Model D"):
         pso_sum = R["pso_ga_summary"]
@@ -897,6 +916,10 @@ elif page == "PSO Optimization":
     c2.metric("Mean Best F1", f"{pso_sum['mean_fitness']:.4f}")
     c3.metric("Std Across Runs", f"{pso_sum['std_fitness']:.4f}")
     c4.metric("Independent Runs", f"{R['pso_cfg']['runs']}")
+    st.caption(
+        "PSO mencari pengaturan RNN berdasarkan validation Macro-F1. Search Space adalah batas pilihan eksperimen; "
+        "Optimal Hyperparameters menampilkan konfigurasi terbaik yang ditemukan dalam batas dan budget tersebut."
+    )
 
     col_space, col_conv = st.columns([1.05, 1.35])
     with col_space:
@@ -952,11 +975,11 @@ elif page == "PSO Optimization":
         st.subheader("Optimal Hyperparameters Discovered")
         best_hp = pso_sum["best_hp"]
         hp_cols = st.columns(5)
-        hp_cols[0].metric("Learning Rate", f"{best_hp['lr']:.5f}")
-        hp_cols[1].metric("RNN Units", f"{best_hp['units']}")
-        hp_cols[2].metric("Dropout", f"{best_hp['dropout']:.3f}")
-        hp_cols[3].metric("Seq Length", f"{best_hp['seq_len']}")
-        hp_cols[4].metric("Batch Size", f"{best_hp['batch']}")
+        hp_cols[0].metric("Learning Rate", f"{best_hp['lr']:.5f}", help="Mengatur besar langkah pembaruan bobot saat training; bukan nilai akurasi.")
+        hp_cols[1].metric("RNN Units", f"{best_hp['units']}", help="Jumlah unit memori pada lapisan RNN; menentukan kapasitas jaringan.")
+        hp_cols[2].metric("Dropout", f"{best_hp['dropout']:.3f}", help="Proporsi unit yang dinonaktifkan secara acak saat training untuk membantu mengurangi overfitting.")
+        hp_cols[3].metric("Seq Length", f"{best_hp['seq_len']}", help="Jumlah baris sensor berurutan yang dibaca untuk satu prediksi; bukan durasi dalam detik.")
+        hp_cols[4].metric("Batch Size", f"{best_hp['batch']}", help="Jumlah contoh yang diproses bersama sebelum satu pembaruan bobot saat training.")
 
     st.subheader("Per-Run Global Best Summary")
     run_rows = [
@@ -983,11 +1006,12 @@ elif page == "Neural Network (RNN)":
     tm = R["test_metrics"]
 
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("Test Accuracy", f"{tm['accuracy']*100:.2f}%")
-    m2.metric("Macro Precision", f"{tm['precision']:.4f}")
-    m3.metric("Macro Recall", f"{tm['recall']:.4f}")
-    m4.metric("Macro F1-Score", f"{tm['f1_macro']:.4f}")
-    m5.metric("MAE (Expected Occ)", f"{tm['mae_exp']:.3f} persons")
+    m1.metric("Test Accuracy", f"{tm['accuracy']*100:.2f}%", help="Proporsi prediksi kelas yang sama dengan label aktual pada test set.")
+    m2.metric("Macro Precision", f"{tm['precision']:.4f}", help="Dari prediksi suatu kelas, berapa proporsi yang benar? Nilai dirata-ratakan dengan bobot sama untuk setiap kelas.")
+    m3.metric("Macro Recall", f"{tm['recall']:.4f}", help="Dari seluruh sampel aktual suatu kelas, berapa yang berhasil ditemukan? Nilai dirata-ratakan antar-kelas.")
+    m4.metric("Macro F1-Score", f"{tm['f1_macro']:.4f}", help="Rata-rata F1 tiap kelas; F1 menyeimbangkan precision dan recall. Semakin tinggi biasanya semakin baik.")
+    m5.metric("MAE (Expected Occ)", f"{tm['mae_exp']:.3f} persons", help="Rata-rata selisih absolut antara jumlah orang aktual dan expected occupancy. Satuannya orang; semakin kecil semakin baik.")
+    st.caption("KPI ini berasal dari test set untuk satu seed final terpilih. Halaman Model Comparison merangkum beberapa seed, sehingga angkanya dapat berbeda.")
 
     col_arch, col_seeds = st.columns([1.1, 1])
     with col_arch:
@@ -1002,7 +1026,7 @@ elif page == "Neural Network (RNN)":
 
     with col_seeds:
         st.subheader(f"Multi-Seed Selection (Best Seed = {R['best_seed']})")
-        st.caption("Best checkpoint selected strictly by Validation Macro-F1 (no test-set peeking).")
+        st.caption("Seed dipilih berdasarkan validation Macro-F1, lalu validation loss jika seri. Dalam setiap training, bobot terbaik dipulihkan berdasarkan validation loss; test score hanya untuk pelaporan.")
         st.dataframe(pd.DataFrame(R["model_d_seed_table"]), width="stretch", hide_index=True)
 
     # Training & Validation Loss / Accuracy Curves
@@ -1027,6 +1051,7 @@ elif page == "Neural Network (RNN)":
     col_cm, col_rep = st.columns([1, 1.35])
     with col_cm:
         st.subheader("Confusion Matrix (Test Set)")
+        st.caption("Baris = jumlah orang aktual; kolom = kelas prediksi. Sel diagonal adalah prediksi benar, sedangkan sel lain menunjukkan kesalahan.")
         cm = np.array(R["confusion"])
         fig_cm = px.imshow(
             cm,
@@ -1052,7 +1077,10 @@ elif page == "Neural Network (RNN)":
     # Actual vs Predicted Occupancy Timeline on Test Set
     if test_pred_df is not None:
         st.subheader("Actual vs. RNN Predicted Occupancy on Test Set")
-        n_show = st.slider("Number of test samples to display", 100, len(test_pred_df), min(500, len(test_pred_df)), 50)
+        n_show = st.slider(
+            "Number of test samples to display", 100, len(test_pred_df), min(500, len(test_pred_df)), 50,
+            help="Menampilkan sejumlah sampel test pertama pada grafik. Tidak mengubah KPI yang dihitung dari seluruh test set.",
+        )
         sub_tp = test_pred_df.iloc[:n_show]
         fig_tp = go.Figure()
         fig_tp.add_trace(
@@ -1120,6 +1148,10 @@ elif page == "Fuzzy Inference (HVAC)":
 
     # Interactive Sandbox
     st.subheader("2. Interactive Mamdani Inference & Defuzzification Explorer")
+    st.caption(
+        "Geser kedua input untuk mencoba fuzzy secara langsung. Membership (μ) menunjukkan derajat kecocokan dengan suatu kategori; "
+        "centroid merangkum area output menjadi score rekomendasi 0–100, bukan persentase energi yang terukur."
+    )
     sc1, sc2 = st.columns([1, 1.8])
     with sc1:
         sim_occ = st.slider("Simulated Expected Occupancy (persons)", 0.0, 3.0, 1.65, 0.05)
@@ -1158,6 +1190,7 @@ elif page == "Fuzzy Inference (HVAC)":
 
     with col_me:
         st.subheader("4. Model E Evaluation on Test Set")
+        st.caption("Referensi HVAC dihitung dari jumlah orang aktual dan CO₂ yang sama. KPI ini mengevaluasi kecocokan rekomendasi pada test set dan tidak berubah saat slider sandbox digeser.")
         me = R["model_e"]
         ec1, ec2, ec3 = st.columns(3)
         ec1.metric("Label Agreement", f"{me['label_agreement_pct']:.1f}%")
@@ -1190,7 +1223,10 @@ elif page == "Prediction / Simulation":
             "Preset: 2 Occupants",
             "Preset: 3 Occupants (High Load)",
         ]
-        preset_name = st.selectbox("Room Preset", preset_options)
+        preset_name = st.selectbox(
+            "Room Preset", preset_options,
+            help="Preset mengisi nilai awal sensor, bukan memaksa jawaban model. Custom memakai median dataset; preset kelas memakai median training jika profilnya tersedia.",
+        )
         preset_class = preset_options.index(preset_name) - 1
         if preset_class < 0:
             defaults = data_df[FEATS].median().to_dict()
@@ -1230,9 +1266,10 @@ elif page == "Prediction / Simulation":
 
         st.divider()
         st.subheader("Room-level Prediction")
+        st.caption("Predicted Class memilih kelas dengan probabilitas terbesar. Expected Occupancy menghitung Σ p(k) × k, sehingga dapat berupa pecahan yang menggambarkan estimasi probabilistik.")
         r1, r2, r3, r4 = st.columns(4)
         r1.metric("Predicted Occupancy Class", f"{pred_out['pred_class']} person(s)")
-        r2.metric("Expected Occupancy (Σ p·k)", f"{pred_out['expected_occupancy']:.2f}")
+        r2.metric("Expected Occupancy (Σ p·k)", f"{pred_out['expected_occupancy']:.2f}", help="p(k) adalah probabilitas kelas k, dengan k = 0, 1, 2, 3 orang. Nilai ini menjadi input kontinu untuk fuzzy.")
         r3.metric("Input CO₂", f"{pred_out['co2_ppm']:.0f} ppm")
         r4.metric("HVAC Recommendation", fz["label"], f"Score {fz['score']:.1f}/100")
 
@@ -1283,6 +1320,7 @@ elif page == "Prediction / Simulation":
                 width="stretch",
             )
             st.caption(f"CSV must contain all 16 sensor columns and at least `{SEQ_LEN}` chronological rows.")
+            st.caption("Urutan CSV digunakan apa adanya. Siapkan baris secara kronologis dan kontinu; mode upload tidak memisahkan recording gap secara otomatis.")
         with up_col:
             uploaded = st.file_uploader("Upload Sensor CSV File", type=["csv"])
 
@@ -1323,6 +1361,7 @@ elif page == "Prediction / Simulation":
                 st.plotly_chart(fig_b, width="stretch")
 
                 st.dataframe(batch_df.head(50), width="stretch")
+                st.caption(f"Preview menampilkan hingga 50 hasil pertama; unduhan memuat seluruh hasil. Jumlah window = jumlah baris − {SEQ_LEN} + 1. Confidence adalah probabilitas terbesar model, bukan accuracy.")
                 st.download_button(
                     "📥 Download Batch Predictions CSV",
                     data=batch_df.to_csv(index=False).encode("utf-8"),
@@ -1346,6 +1385,10 @@ elif page == "Model Comparison (A–E)":
     st.subheader("1. Quantitative Comparison Table (Models A–D vs. Dummy Baseline)")
     display_cols = ["Model", "n_features", "accuracy", "precision", "recall", "f1_macro", "mae_exp", "mape_exp"]
     st.dataframe(comp_df[display_cols], width="stretch", hide_index=True)
+    st.caption(
+        "A: RNN baseline · B: GA + RNN · C: PSO + RNN · D: GA + PSO + RNN. Mean ± std menunjukkan rata-rata dan variasi antar-seed; "
+        "F1 lebih tinggi dan MAE lebih rendah biasanya lebih baik. Selisih kecil perlu dibaca bersama variasinya."
+    )
 
     st.subheader("GA Variants on the Same Test Windows")
     if GA_REVISION is None:
