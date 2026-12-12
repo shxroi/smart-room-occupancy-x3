@@ -206,6 +206,42 @@ python train_pipeline.py --fast
 
 In **Prediction / Simulation → Manual Sensor Input**, choose a room preset, adjust the sensor controls, and select a channel to inspect. The [lab schematic](https://spcrc.iiit.ac.in/blog/posts/8_dataset_occupancy.html#sensor-node-placement) shows the seven nodes and current readings, not occupant locations. The adjacent chart shows the selected channel by recorded occupancy on the training split. For PIR, it shows the fraction of readings with detected motion. The chart stacks below the schematic on narrow screens. **GA Optimization** shows the fitness components, λ trials, and validation ablation. **Model Comparison (A–E)** shows the three-variant Macro-F1 chart below the results table.
 
+### Matched sensor-characteristic comparison
+
+Open **Model Comparison (A–E) → Perbandingan Revisi Karakteristik Sensor — Sebelum vs Sesudah**. This section reads `artifacts/sensor_comparison.json`, independently of the deployed model and its historical A–E metrics.
+
+The comparison retrains the previous directional-score GA and the revised mutual-information objectives under the same GA budget per objective. The revision searches three predeclared weight configurations versus one legacy configuration, so its total search budget is larger. The revised candidate is selected by validation Macro-F1, then fewer channels, then predeclared trial order. Test scores never select the candidate. The final comparison uses:
+
+- Five paired seeds (`1–5`), up to 45 final epochs with the existing early-stopping rules.
+- The same fixed baseline RNN (`32` units, window `5`, dropout `0.2`, learning rate `0.001`, batch `32`); PSO is not retuned in this experiment.
+- Three GA runs per objective, population `10`, up to `7` generations, and `6` evaluation epochs. The sparsity coefficient is held at the previous deployment's value to isolate the change in sensor scoring.
+- Identical blocked test endpoints, including the history requirement of the deployed comparison. The packaged deployment gives `1,185` common endpoints.
+- A control using all channels, and `Only` / `Without` experiments for temperature, light, sound, CO2 level, CO2 slope, and PIR.
+
+The dashboard shows mean ± population standard deviation, paired before/after deltas, selected channels and their MI estimates, modality experiments, and per-seed metrics. Positive delta means higher test Macro-F1, not proof of statistical significance or a causal sensor effect. Identical selected masks reuse the same deterministic per-seed evaluation. No experiment replaces `model_final.keras` or `results.json` automatically.
+
+Packaged full-budget results ([raw experiment](artifacts/sensor_comparison.json)):
+
+| Condition | Channels | Test Macro-F1 (mean ± std) | Accuracy (mean) | MAE expected (people) |
+| --- | ---: | ---: | ---: | ---: |
+| All-channel control | 16 | 0.934356 ± 0.006992 | 98.1941% | 0.024895 |
+| Before: legacy directional score | 10 | 0.935098 ± 0.001163 | 98.2110% | 0.019405 |
+| After: sensor characteristics | 10 | 0.935098 ± 0.001163 | 98.2110% | 0.019405 |
+
+All three revised weight configurations selected the same mask as the legacy objective. Validation scores and channel counts tied, so the first predeclared revised configuration won (`lambda=0`, `beta=0.005`, `gamma=0`); the selected configuration therefore has no active redundancy penalty. Before/after test delta is exactly **0 percentage points**. The changed fitness values reflect different objective formulas and are not evidence of improved prediction. The report contains 75 condition/seed records, backed by 70 distinct final fits because the identical before/after masks reuse evaluations.
+
+Sensor-type experiments still reveal different predictive contributions in this setup: removing all light channels reduces mean F1 from `0.934356` to `0.835150` (−9.9206 pp); using light alone gives `0.784377`, temperature alone `0.649160`, and PIR alone `0.686699`. These results describe this dataset and training protocol, not universal sensor quality. For a presentation: *“Revisi membedakan cara menilai karakteristik sensor. Pada eksperimen ini pilihan kanal dan akurasi belum berubah, tetapi pengujian per jenis sensor menunjukkan bahwa informasi yang disumbangkan tiap jenis sensor berbeda.”*
+
+```bash
+# Full matched comparison; independent, resumable output
+python train_sensor_comparison.py
+
+# Reduced-budget diagnostic, explicitly saved outside the packaged results
+python train_sensor_comparison.py --fast --output tmp/sensor_comparison_fast.json
+```
+
+The runner writes the final JSON atomically only after all conditions finish. It stores resumable validation and final-fit checkpoints under `tmp/sensor_comparison_cache`, keyed by dataset, code hashes, library versions, and protocol. Results include per-seed confusion counts so the dashboard can verify accuracy, Macro-F1, aggregates, and paired deltas. A changed deployment or source dataset is flagged when viewing an older report. Blocked evaluation is not a strictly forward-only forecasting test, and the deployed main dashboard can still show its earlier fast-training results.
+
 ---
 
 ## Deploying to GitHub & Streamlit Community Cloud

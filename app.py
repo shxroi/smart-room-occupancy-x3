@@ -32,6 +32,7 @@ from src.fuzzy_hvac import (
 from src.hybrid_pipeline import hybrid_predict_batch, hybrid_predict_window
 from src.rnn_model import build_rnn
 from src.room_visualization import room_figure
+from src.comparison_dashboard import show_sensor_comparison
 
 st.set_page_config(
     page_title="Smart Room Occupancy – Kelompok X3",
@@ -233,7 +234,10 @@ st.sidebar.markdown(
 st.sidebar.divider()
 st.sidebar.caption("Institut Teknologi Kalimantan (ITK)\nGasal 2026/2027")
 if R.get("fast_mode"):
-    st.sidebar.warning("Loaded model: fast training run. Full training results have not been loaded.")
+    if (ARTIFACTS_DIR / "sensor_comparison.json").is_file():
+        st.sidebar.warning("Model deployment: fast training. Hasil eksperimen revisi tersedia terpisah di Model Comparison; budget-nya tercantum pada panel perbandingan.")
+    else:
+        st.sidebar.warning("Loaded model: fast training run. Full training results have not been loaded.")
 else:
     st.sidebar.caption("Loaded model: full training budget.")
 
@@ -710,6 +714,8 @@ elif page == "GA Optimization":
         st.dataframe(pd.DataFrame(GA_REVISION["characteristics"]["rows"]), hide_index=True)
         st.dataframe(pd.DataFrame(GA_REVISION["objective_trials"]), hide_index=True)
         st.write("Selected-mask fitness components", GA_REVISION["fitness_components"])
+    elif (ARTIFACTS_DIR / "sensor_comparison.json").is_file():
+        st.info("Halaman GA ini menjelaskan model deployment dengan objective sebelumnya. Hasil revisi karakteristik sensor dapat dilihat di Model Comparison → Perbandingan Revisi Karakteristik Sensor.")
     else:
         st.info("Sensor-type fitness experiments are ready in the training pipeline. Retrain to populate their results; this model still uses the previous objective.")
 
@@ -1383,6 +1389,10 @@ elif page == "Model Comparison (A–E)":
     comp_num = pd.DataFrame(R["comparison_num"])
 
     st.subheader("1. Quantitative Comparison Table (Models A–D vs. Dummy Baseline)")
+    st.caption(
+        f"Hasil training model deployment · budget {'fast' if R.get('fast_mode') else 'full'}. "
+        "Perbandingan revisi karakteristik sensor di bawah memiliki protokol eksperimen tersendiri."
+    )
     display_cols = ["Model", "n_features", "accuracy", "precision", "recall", "f1_macro", "mae_exp", "mape_exp"]
     st.dataframe(comp_df[display_cols], width="stretch", hide_index=True)
     st.caption(
@@ -1390,7 +1400,11 @@ elif page == "Model Comparison (A–E)":
         "F1 lebih tinggi dan MAE lebih rendah biasanya lebih baik. Selisih kecil perlu dibaca bersama variasinya."
     )
 
+    has_sensor_comparison = show_sensor_comparison(ARTIFACTS_DIR)
+
     st.subheader("GA Variants on the Same Test Windows")
+    if has_sensor_comparison:
+        st.caption("Grafik berikut adalah hasil GA pada training model deployment. Perbandingan revisi yang diuji ulang dengan budget seragam tersedia pada bagian Sebelum vs Sesudah di atas.")
     if GA_REVISION is None:
         st.info(REVISION_REQUIRED)
     else:
@@ -1441,6 +1455,8 @@ elif page == "Model Comparison (A–E)":
     if GA_REVISION and GA_REVISION.get("sensor_experiments"):
         st.caption("Each sensor type alone, then all channels except that type. Same baseline RNN hyperparameters, seeds, and test timestamps as Model A. Differences measure predictive utility, not causal effects.")
         st.dataframe(pd.DataFrame(GA_REVISION["sensor_experiments"]), hide_index=True)
+    elif has_sensor_comparison:
+        st.caption("Hasil eksperimen tiap jenis sensor tersedia pada tab ‘Eksperimen per jenis sensor’ dalam perbandingan revisi di atas.")
     else:
         st.info("Run full training to generate temperature, light, sound, CO₂ level, CO₂ slope, and PIR experiments.")
 
